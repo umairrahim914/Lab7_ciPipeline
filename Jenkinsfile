@@ -4,9 +4,11 @@ pipeline {
     stage('Install') {
       steps {
         sh '''
-          python -m venv .venv
+          if [ ! -d ".venv" ]; then
+            python -m venv .venv
+          fi
           . .venv/Scripts/activate
-          pip install -r requirements.txt
+          pip install --no-cache-dir -r requirements.txt
         '''
       }
     }
