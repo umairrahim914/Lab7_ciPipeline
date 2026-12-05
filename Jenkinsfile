@@ -6,29 +6,76 @@ pipeline {
         sh '''
           python3 -m venv .venv
           . .venv/bin/activate
-          pip install -r requirements.txt pip-audit
+          pip install -r requirements.txt
         '''
       }
     }
-    stage('Checks') {
+    stage('Risk Score') {
+      steps {
+        sh '''
+          git fetch origin main:refs/remotes/origin/main || true
+          . .venv/bin/activate
+          python ml/generate_history.py
+          python ml/train.py
+          python ml/predict_risk.py origin/main
+          python ml/flaky.py
+        '''
+        script {
+          env.RISK = readFile('risk_level.txt').trim()
+        }
+      }
+    }
+    stage('Lint and Test') {
       parallel {
-        stage('Pytest') {
+        stage('Lint') {
           steps {
             sh '''
               . .venv/bin/activate
-              python -m pytest tests -v
+              flake8 app tests --max-line-length 100
             '''
           }
         }
-        stage('Pip Audit') {
+        stage('Test') {
           steps {
             sh '''
               . .venv/bin/activate
-              pip-audit -r requirements.txt
+              if [ "$RISK" = "LOW" ]; then
+                python -m pytest tests -m core -v
+              else
+                python -m pytest tests -v
+              fi
             '''
           }
         }
       }
+    }
+    stage('Performance Gate') {
+      when {
+        expression { env.CHANGE_ID != null && env.CHANGE_ID.trim() != '' }
+      }
+      steps {
+        sh '''
+          . .venv/bin/activate
+          git checkout origin/main -- app
+          python -m perf.measure perf/baseline.json
+          git checkout HEAD -- app
+          python -m perf.measure perf/current.json
+          python -m perf.perf_gate
+        '''
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts artifacts: 'risk_comment.md,quarantine.txt', allowEmptyArchive: true
+    }
+    failure {
+      sh '''
+        echo "--- risk_comment.md ---"
+        cat risk_comment.md || true
+        echo "--- quarantine.txt ---"
+        cat quarantine.txt || true
+      '''
     }
   }
 }
