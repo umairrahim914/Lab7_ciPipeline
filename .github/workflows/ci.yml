@@ -1,0 +1,75 @@
+name: AI-Enabled CI
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  risk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      level: ${{ steps.risk.outputs.level }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Train model and score PR risk
+        id: risk
+        run: |
+          python ml/generate_history.py
+          python ml/train.py
+          python ml/predict_risk.py origin/${{ github.base_ref }}
+          python ml/flaky.py
+
+      - name: Add risk comment to job summary
+        run: cat risk_comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upsert PR risk comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- risk-report-bot -->';
+            const content = `${marker}\n${fs.readFileSync('risk_comment.md', 'utf8')}`;
+            const issue_number = context.issue.number;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number,
+            });
+
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: content,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number,
+                body: content,
+              });
+            }
+```[cite: 1]
+
+### 2. How to Test and Capture the Two PRs
+1. Save `.github/workflows/ci.yml` in VS Code (`Lab7_ciPipeline/.github/workflows/ci.yml`), then commit and push it to `main` (and make sure `ml/predict_risk.py` actually writes `risk_comment.md`—if `risk_comment.md` isn't generated yet, `fs.readFileSync('risk_comment.md')` will throw a file-not-found error)[cite: 1, 2].
+2. **Low-risk PR:** Create a branch from `main`, make a tiny edit (like adding a comment line to `tests/test_orders.py`), push the branch, and open a PR[cite: 1]. Once the `risk` job finishes, screenshot/copy the bot comment showing `LOW` risk[cite: 1]. If you push another small commit to that same branch, the script finds `<!-- risk-report-bot -->` and updates that same comment instead of posting a second one[cite: 1].
+3. **High-risk PR:** Switch back to `main`, create a new branch, add many changed files/lines and extra packages to `requirements.txt`, push, and open a second PR[cite: 1]. Screenshot/copy the bot comment showing `HIGH` risk[cite: 1].
+
+Do you already have `ml/predict_risk.py` written to output `risk_comment.md`, or do you want to set that file up next?
