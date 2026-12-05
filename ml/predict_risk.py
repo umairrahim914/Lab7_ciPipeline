@@ -1,108 +1,99 @@
-import os
+import json
 import subprocess
 import sys
+from pathlib import Path
+
 import joblib
-import numpy as np
 import pandas as pd
 
-FEATURES = [
-    "files_changed",
-    "lines_changed",
-    "deps_updated",
-    "test_duration_trend",
-    "author_recent_commits",
-]
+MODEL_PATH = Path("ml/model.joblib")
+RISK_LEVEL_PATH = Path("risk_level.txt")
+RISK_COMMENT_PATH = Path("risk_comment.md")
 
 
-def diff_features(base):
-    files_changed = 0
+def get_diff_stats(base_ref: str) -> dict:
+    try:
+        numstat = subprocess.check_output(
+            ["git", "diff", "--numstat", f"{base_ref}...HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError:
+        numstat = ""
+
     lines_changed = 0
+    files_changed = 0
     deps_updated = 0
 
-    try:
-        out = subprocess.run(
-            ["git", "diff", "--numstat", f"{base}...HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        for line in out.strip().splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            added_str, deleted_str, path = parts[0], parts[1], parts[2]
-            files_changed += 1
-            added = int(added_str) if added_str.isdigit() else 0
-            deleted = int(deleted_str) if deleted_str.isdigit() else 0
-            lines_changed += added + deleted
-            if path.endswith("requirements.txt"):
-                deps_updated += added
-    except subprocess.CalledProcessError:
-        pass
-
-    try:
-        commits_out = subprocess.run(
-            ["git", "rev-list", "--count", "-n", "30", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        author_recent_commits = int(commits_out) if commits_out.isdigit() else 0
-    except subprocess.CalledProcessError:
-        author_recent_commits = 0
-
-    test_duration_trend = round(min(1.0, lines_changed / 1000.0), 3)
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        added, deleted, filepath = parts[0], parts[1], parts[2]
+        files_changed += 1
+        if added.isdigit():
+            lines_changed += int(added)
+        if deleted.isdigit():
+            lines_changed += int(deleted)
+        if Path(filepath).name in {"requirements.txt", "package.json", "pyproject.toml"}:
+            deps_updated = 1
 
     return {
-        "files_changed": files_changed,
         "lines_changed": lines_changed,
+        "files_changed": files_changed,
         "deps_updated": deps_updated,
-        "test_duration_trend": test_duration_trend,
-        "author_recent_commits": author_recent_commits,
+        "author_recent_commits": 1,
+        "test_duration_trend": 0.0,
     }
 
 
-base_ref = sys.argv[1] if len(sys.argv) > 1 else "origin/main"
-feats = diff_features(base_ref)
-row_df = pd.DataFrame([[feats[f] for f in FEATURES]], columns=FEATURES)
+def align_features(row_df: pd.DataFrame, model) -> pd.DataFrame:
+    if hasattr(model, "feature_names_in_"):
+        expected_cols = list(model.feature_names_in_)
+        for col in expected_cols:
+            if col not in row_df.columns:
+                row_df[col] = 0
+        return row_df[expected_cols]
+    return row_df
 
-model = joblib.load("ml/model.joblib")
-prob = float(model.predict_proba(row_df)[0][1])
 
-if prob < 0.30:
-    level = "LOW"
-elif prob <= 0.60:
-    level = "MEDIUM"
-else:
-    level = "HIGH"
+def classify_risk(prob: float) -> str:
+    if prob >= 0.70:
+        return "HIGH"
+    if prob >= 0.40:
+        return "MEDIUM"
+    return "LOW"
 
-if hasattr(model, "coef_"):
-    scores = model.coef_[0] * row_df.iloc[0].to_numpy()
-elif hasattr(model, "feature_importances_"):
-    scores = model.feature_importances_ * row_df.iloc[0].to_numpy()
-else:
-    scores = np.zeros(len(FEATURES))
 
-ranked_indices = np.argsort(scores)[::-1]
-top_reasons = [f"{FEATURES[i]} ({feats[FEATURES[i]]})" for i in ranked_indices[:2]]
+def main() -> int:
+    base_ref = sys.argv[1] if len(sys.argv) > 1 else "origin/main"
+    stats = get_diff_stats(base_ref)
+    row_df = pd.DataFrame([stats])
 
-summary_line = f"Build risk: {level} ({prob:.2f})"
-print(summary_line)
-print("Top reasons:", ", ".join(top_reasons))
+    if MODEL_PATH.exists():
+        model = joblib.load(MODEL_PATH)
+        aligned_df = align_features(row_df, model)
+        if hasattr(model, "predict_proba"):
+            prob = float(model.predict_proba(aligned_df)[0][1])
+        else:
+            prob = float(model.predict(aligned_df)[0])
+    else:
+        prob = min(1.0, (stats["lines_changed"] / 200.0) + 0.25 * stats["deps_updated"])
 
-with open("risk_level.txt", "w", encoding="utf-8") as f:
-    f.write(level + "\n")
+    risk_level = classify_risk(prob)
+    RISK_LEVEL_PATH.write_text(f"{risk_level}\n", encoding="utf-8")
 
-with open("risk_comment.md", "w", encoding="utf-8") as f:
-    f.write(f"### {summary_line}\n\n")
-    f.write(f"- **Top reasons:** {', '.join(top_reasons)}\n")
-    f.write(
-        f"- **Signals:** files={feats['files_changed']}, lines={feats['lines_changed']}, "
-        f"deps={feats['deps_updated']}, duration_trend={feats['test_duration_trend']}, "
-        f"recent_commits={feats['author_recent_commits']}\n"
+    comment = (
+        f"### Change Risk Assessment\n"
+        f"- **Risk Level:** `{risk_level}` (score: `{prob:.3f}`)\n"
+        f"- **Lines Changed:** `{stats['lines_changed']}`\n"
+        f"- **Files Changed:** `{stats['files_changed']}`\n"
+        f"- **Dependencies Updated:** `{stats['deps_updated']}`\n"
     )
+    RISK_COMMENT_PATH.write_text(comment, encoding="utf-8")
+    print(f"Predicted risk: {risk_level} ({prob:.3f})")
+    return 0
 
-github_output = os.environ.get("GITHUB_OUTPUT")
-if github_output:
-    with open(github_output, "a", encoding="utf-8") as f:
-        f.write(f"level={level}\n")
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,9 +4,11 @@ pipeline {
     stage('Install') {
       steps {
         sh '''
-          python3 -m venv .venv
-          . .venv/bin/activate
-          pip install -r requirements.txt
+          if [ ! -d ".venv" ]; then
+            python -m venv .venv
+          fi
+          . .venv/Scripts/activate
+          pip install --no-cache-dir -r requirements.txt
         '''
       }
     }
@@ -14,7 +16,7 @@ pipeline {
       steps {
         sh '''
           git fetch origin main:refs/remotes/origin/main || true
-          . .venv/bin/activate
+          . .venv/Scripts/activate
           python ml/generate_history.py
           python ml/train.py
           python ml/predict_risk.py origin/main
@@ -30,7 +32,7 @@ pipeline {
         stage('Lint') {
           steps {
             sh '''
-              . .venv/bin/activate
+              . .venv/Scripts/activate
               flake8 app tests --max-line-length 100
             '''
           }
@@ -38,7 +40,7 @@ pipeline {
         stage('Test') {
           steps {
             sh '''
-              . .venv/bin/activate
+              . .venv/Scripts/activate
               if [ "$RISK" = "LOW" ]; then
                 python -m pytest tests -m core -v
               else
@@ -55,7 +57,7 @@ pipeline {
       }
       steps {
         sh '''
-          . .venv/bin/activate
+          . .venv/Scripts/activate
           git checkout origin/main -- app
           python -m perf.measure perf/baseline.json
           git checkout HEAD -- app
